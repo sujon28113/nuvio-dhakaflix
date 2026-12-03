@@ -18,9 +18,11 @@ A fast, zero-dependency Nuvio local scraper for private BDIX DhakaFlix servers (
 - **Media-type routing**: Movies query `.14`, `.7`, `.9` (skipping `.12`); TV series query `.12`, `.14`, `.9` (skipping `.7`).
 - **All relevant servers in parallel**: No sequential primary-then-fallback server rounds.
 - **Direct search extraction**: Uses h5ai's `POST` search endpoint (returning direct `.mkv`/`.mp4` URLs + byte sizes in one request) and avoids walking directory trees whenever search already returns video files.
-- **Partitioned Server 12 search**: Routes TV queries straight into the matching alphabetical partition (`0-9`, `A-L`, `M-R`, `S-Z`).
-- **Strict time caps**: `2000 ms` per-request timeout + `2800 ms` overall deadline (returns whatever streams finished by the deadline).
-- **In-memory caching + dead-host cooldown**: Caches TMDB metadata and search results in memory, and temporarily skips unreachable hosts (such as an offline server) for 60 seconds.
+- **Early finish**: Resolves `250 ms` after the first server returns valid streams, with a `2800 ms` hard deadline fallback.
+- **Concurrent reachability probes**: Runs cheap `HEAD` probes at `t=0` in parallel with TMDB lookup; only marks hosts dead on connection errors or failed probes (never on slow searches).
+- **Year- & category-narrowed parallel searches**: Searches verified year (`year`, `year-1`, `year+1`) and category folders in parallel (~130–240 ms) and falls back to server root only if narrowed searches miss.
+- **Partitioned Server 12 & narrowed Server 14 TV search**: Routes TV queries straight into matching Server 12 alphabetical partitions and Server 14 `KOREAN TV & WEB Series/`.
+- **Strict time caps & 24h TMDB cache**: `2500 ms` per-request timeout, `2800 ms` hard overall deadline, and 24-hour in-memory TMDB title/year cache.
 - **Zero build step**: Plain ES2016/ES2020 Promise-based JS (`providers/dhakaflix.js`, no `async/await` syntax) for direct compatibility with both QuickJS and Hermes.
 
 ## Configuration

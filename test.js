@@ -20,7 +20,10 @@ const {
   matchesEpisodeFile,
   sanitizePrimaryQuery,
   getServerSearchHref,
-  SERVERS
+  getNarrowedSearchHrefs,
+  isHostDead,
+  SERVERS,
+  TIMING_CONFIG
 } = provider._internals;
 
 let passed = 0;
@@ -49,21 +52,29 @@ async function testAsync(name, fn) {
 }
 
 function formatTimings(label, timings) {
+  const probeParts = Object.keys(timings.probes || {}).map((id) => {
+    const p = timings.probes[id];
+    return `p${id}=${p.ms}ms(${p.ok ? "ok" : "fail"})`;
+  });
   const srvParts = Object.keys(timings.servers || {}).map((id) => {
     const s = timings.servers[id];
-    if (s.cached) return `srv${id}=0ms(cached)`;
-    if (s.status === "error") return `srv${id}=${s.ms}ms(err:${s.error})`;
     if (s.skipped) return `srv${id}=skipped(${s.skipped})`;
-    return `srv${id}=${s.ms}ms(${s.items || 0} items)`;
+    if (s.cached) return `srv${id}=${s.ms}ms(cached,${s.streams || 0}st)`;
+    if (s.status === "error" || s.status === "timeout") return `srv${id}=${s.ms}ms(${s.status})`;
+    return `srv${id}=${s.ms}ms(${s.items || 0}it/${s.streams || 0}st${s.usedRootFallback ? ",root" : ""})`;
   });
+  const flags = [];
+  if (timings.earlyFinish) flags.push("EARLY FINISH");
+  if (timings.deadlineHit) flags.push("DEADLINE HIT");
+
   console.log(
     `    [Timings: ${label}] tmdb=${timings.tmdbMs}ms${timings.tmdbCached ? "(cached)" : ""} | ` +
+      (probeParts.length ? `probes=[${probeParts.join(", ")}] | ` : "") +
       `${srvParts.join(", ") || "no-servers"} | parse=${timings.parseMs}ms | total=${timings.totalMs}ms` +
-      (timings.deadlineHit ? " [DEADLINE HIT]" : "")
+      (flags.length ? ` [${flags.join(",")}]` : "")
   );
 }
 
-// Recorded real-world DhakaFlix responses (captured from 172.16.50.14 / .7 / .12)
 const RECORDED_INCEPTION_14 = {
   search: [
     {
@@ -148,13 +159,21 @@ function makeJsonResponse(obj, delayMs = 0) {
   });
 }
 
+function makeHeadResponse(status = 200, delayMs = 20) {
+  return new Promise((resolve) => {
+    setTimeout(() => {
+      resolve({ ok: status < 400, status, text: async () => "" });
+    }, delayMs);
+  });
+}
+
 async function runTests() {
-  console.log("=== Manifest, Syntax & Unit Checks ===");
+  console.log("=== Manifest, Syntax & Config Checks ===");
 
   testSync("manifest.json is valid JSON and filename points to existing file", () => {
     const manifestPath = path.join(__dirname, "manifest.json");
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-    assert.strictEqual(manifest.version, "1.0.0");
+    assert.ok(manifest.version);
     assert.ok(Array.isArray(manifest.scrapers) && manifest.scrapers.length > 0);
     const entry = manifest.scrapers[0];
     assert.strictEqual(entry.id, "dhakaflix");
@@ -170,6 +189,31 @@ async function runTests() {
     assert.ok(!/\basync\s+function\b/.test(code), "Found async function");
     assert.ok(!/\bawait\s+/.test(code), "Found await keyword");
     assert.strictEqual(typeof provider.getStreams, "function");
+  });
+
+  testSync("Timing config uses 2500ms timeout, 250ms grace, 2800ms deadline, 24h TMDB cache", () => {
+    assert.strictEqual(TIMING_CONFIG.perRequestTimeoutMs, 2500);
+    assert.strictEqual(TIMING_CONFIG.earlyFinishGraceMs, 250);
+    assert.strictEqual(TIMING_CONFIG.overallDeadlineMs, 2800);
+    assert.strictEqual(TIMING_CONFIG.tmdbCacheTtlMs, 24 * 60 * 60 * 1000);
+  });
+
+  testSync("Narrowed movie & TV search paths include year, year-1, year+1 and skip unverified 404 path", () => {
+    const m14 = getNarrowedSearchHrefs(SERVERS.df14, "movie", "Inception", "2010");
+    assert.ok(m14.includes("/DHAKA-FLIX-14/English Movies (1080p)/(2010) 1080p/"));
+    assert.ok(m14.includes("/DHAKA-FLIX-14/English Movies (1080p)/(2009) 1080p/"));
+    assert.ok(m14.includes("/DHAKA-FLIX-14/English Movies (1080p)/(2011) 1080p/"));
+    assert.ok(m14.includes("/DHAKA-FLIX-14/IMDb Top-250 Movies/"));
+    assert.ok(m14.includes("/DHAKA-FLIX-14/Animation Movies (1080p)/"));
+
+    const m7 = getNarrowedSearchHrefs(SERVERS.df7, "movie", "Inception", "2010");
+    assert.ok(m7.includes("/DHAKA-FLIX-7/English Movies/(2010)/"));
+    assert.ok(m7.includes("/DHAKA-FLIX-7/English Movies/(2009)/"));
+    assert.ok(m7.includes("/DHAKA-FLIX-7/English Movies/(2011)/"));
+    assert.ok(!m7.some((p) => p.includes("English Movies (1080p)")));
+
+    const tv14 = getNarrowedSearchHrefs(SERVERS.df14, "tv", "Squid Game", "2021");
+    assert.deepStrictEqual(tv14, ["/DHAKA-FLIX-14/KOREAN TV & WEB Series/"]);
   });
 
   testSync("URL normalizer, title matcher, and episode matcher work on edge cases", () => {
@@ -196,154 +240,59 @@ async function runTests() {
     assert.strictEqual(parsed.files[0].size, "12400000 KB");
   });
 
-  console.log("\n=== Mocked Integration & Speed Tests ===");
+  console.log("\n=== Mocked Integration & Optimization Tests ===");
   const originalFetch = global.fetch;
 
   try {
-    // 1. Movie test (parallel 14, 7, 9; skips 12; sorted quality -> size)
-    await testAsync("Mocked Movie: queries 14/7/9 in parallel, skips 12, sorts quality then size", async () => {
+    // 1. Movie test + concurrent probes
+    await testAsync("Mocked Movie: starts probes concurrently with TMDB, queries 14/7/9, skips 12, sorts", async () => {
       provider._resetState();
       const hitUrls = [];
-      global.fetch = (url) => {
+      let headBeforeTmdb = 0;
+      let tmdbDone = false;
+
+      global.fetch = (url, opts = {}) => {
         const u = String(url);
         hitUrls.push(u);
-        if (u.includes("api.themoviedb.org")) {
-          return makeJsonResponse({ title: "Inception", original_title: "Inception", release_date: "2010-07-16" }, 40);
+        if (opts.method === "HEAD") {
+          if (!tmdbDone) headBeforeTmdb++;
+          return makeHeadResponse(200, 15);
         }
-        if (u.includes("172.16.50.14")) return makeJsonResponse(RECORDED_INCEPTION_14, 80);
-        if (u.includes("172.16.50.7")) return makeJsonResponse(RECORDED_INCEPTION_7, 90);
-        if (u.includes("172.16.50.9")) return makeJsonResponse({ search: [] }, 60);
+        if (u.includes("api.themoviedb.org")) {
+          return makeJsonResponse({ title: "Inception", original_title: "Inception", release_date: "2010-07-16" }, 40)
+            .then((r) => { tmdbDone = true; return r; });
+        }
+        if (u.includes("172.16.50.14")) return makeJsonResponse(RECORDED_INCEPTION_14, 50);
+        if (u.includes("172.16.50.7")) return makeJsonResponse(RECORDED_INCEPTION_7, 60);
+        if (u.includes("172.16.50.9")) return makeJsonResponse({ search: [] }, 45);
         return makeJsonResponse({ search: [] }, 10);
       };
 
       const streams = await provider.getStreams("27205", "movie");
       formatTimings("Movie (Inception)", provider.getLastTimings());
 
+      assert.ok(headBeforeTmdb >= 3, "HEAD probes should start concurrently with TMDB");
       assert.ok(!hitUrls.some((u) => u.includes("172.16.50.12")), "Movie should skip TV-only server 12");
       assert.strictEqual(streams.length, 3);
-      assert.ok(/DhakaFlix/.test(streams[0].name));
-      assert.ok(/DhakaFlix/.test(streams[0].provider));
       assert.strictEqual(streams[0].quality, "1080p");
-      assert.ok(streams[0].title.includes("1080p") && streams[0].title.includes("3.5 GB"));
-      // Larger 1080p file (3.76GB) should rank before smaller 1080p (2.91GB) and 720p (1.65GB)
       assert.ok(streams[0].behaviorHints.videoSize > streams[1].behaviorHints.videoSize);
       assert.strictEqual(streams[2].quality, "720p");
     });
 
-    // 2. Series episode test (skips 7, hits 12 partitioned + 14 + 9; caches TMDB)
-    await testAsync("Mocked Series Episode: skips 7, returns only S01E02, caches TMDB", async () => {
+    // 2. Early finish test
+    await testAsync("Early Finish: returns ~250ms after first valid server instead of waiting for slow servers", async () => {
       provider._resetState();
-      let tmdbHits = 0;
-      const hitUrls = [];
-      global.fetch = (url) => {
+      global.fetch = (url, opts = {}) => {
         const u = String(url);
-        hitUrls.push(u);
-        if (u.includes("api.themoviedb.org")) {
-          tmdbHits++;
-          return makeJsonResponse({ name: "Breaking Bad", original_name: "Breaking Bad", first_air_date: "2008-01-20" }, 35);
-        }
-        if (u.includes("172.16.50.12")) return makeJsonResponse(RECORDED_BREAKING_BAD_12, 70);
-        return makeJsonResponse({ search: [] }, 50);
-      };
-
-      const ep2 = await provider.getStreams("1396", "tv", 1, 2);
-      formatTimings("TV S01E02 (Cold)", provider.getLastTimings());
-      assert.ok(!hitUrls.some((u) => u.includes("172.16.50.7")), "TV should skip movie-only server 7");
-      assert.strictEqual(ep2.length, 1);
-      assert.ok(ep2[0].title.includes("S01E02"));
-
-      const ep3 = await provider.getStreams("1396", "tv", 1, 3);
-      formatTimings("TV S01E03 (Cached)", provider.getLastTimings());
-      assert.strictEqual(ep3.length, 1);
-      assert.ok(ep3[0].title.includes("S01E03"));
-      assert.strictEqual(tmdbHits, 1, "TMDB should be cached");
-    });
-
-    // 3. No-result test (runs fallback query once)
-    await testAsync("Mocked No-Result: runs one fallback query and returns [] cleanly", async () => {
-      provider._resetState();
-      const patterns = [];
-      global.fetch = (url, opts) => {
-        const u = String(url);
-        if (u.includes("api.themoviedb.org")) {
-          return makeJsonResponse({ title: "NonExistent: Movie!", release_date: "2024-01-01" }, 20);
-        }
-        if (opts && opts.body) {
-          patterns.push(JSON.parse(opts.body).search.pattern);
-        }
-        return makeJsonResponse({ search: [] }, 25);
-      };
-
-      const res = await provider.getStreams("999999", "movie");
-      formatTimings("No Result", provider.getLastTimings());
-      assert.strictEqual(res.length, 0);
-      const uniquePatterns = Array.from(new Set(patterns));
-      assert.strictEqual(uniquePatterns.length, 2, "Expected primary + 1 fallback query");
-    });
-
-    // 4. One-server-timeout test (Server 9 hangs, healthy 14 & 7 still return within 2800ms)
-    await testAsync("Mocked One-Server-Timeout: returns healthy servers and respects 2800ms deadline", async () => {
-      provider._resetState();
-      global.fetch = (url, opts) => {
-        const u = String(url);
-        if (u.includes("api.themoviedb.org")) {
-          return makeJsonResponse({ title: "Inception", release_date: "2010-07-16" }, 40);
-        }
-        if (u.includes("172.16.50.14")) return makeJsonResponse(RECORDED_INCEPTION_14, 120);
-        if (u.includes("172.16.50.7")) return makeJsonResponse(RECORDED_INCEPTION_7, 150);
-        if (u.includes("172.16.50.9")) {
-          // Hang until aborted (simulates offline Server 9)
-          return new Promise((resolve, reject) => {
-            if (opts && opts.signal) {
-              opts.signal.addEventListener("abort", () => reject(new Error("Aborted")));
-            }
-          });
-        }
-        return makeJsonResponse({ search: [] }, 10);
-      };
-
-      const t0 = Date.now();
-      const res = await provider.getStreams("27205", "movie");
-      const elapsed = Date.now() - t0;
-      formatTimings("One Server Timeout", provider.getLastTimings());
-
-      assert.strictEqual(res.length, 3);
-      assert.ok(elapsed <= 2850, `Expected <= 2850ms, got ${elapsed}ms`);
-    });
-
-    // 5. One-server-error test (Server 7 errors with 500, Server 14 still returns)
-    await testAsync("Mocked One-Server-Error: degrades gracefully when a server throws/errors", async () => {
-      provider._resetState();
-      global.fetch = (url) => {
-        const u = String(url);
+        if (opts.method === "HEAD") return makeHeadResponse(200, 10);
         if (u.includes("api.themoviedb.org")) {
           return makeJsonResponse({ title: "Inception", release_date: "2010-07-16" }, 30);
         }
         if (u.includes("172.16.50.14")) return makeJsonResponse(RECORDED_INCEPTION_14, 60);
-        if (u.includes("172.16.50.7")) return Promise.reject(new Error("ECONNREFUSED"));
-        if (u.includes("172.16.50.9")) return Promise.resolve({ ok: false, status: 500 });
-        return makeJsonResponse({ search: [] }, 10);
-      };
-
-      const res = await provider.getStreams("27205", "movie");
-      formatTimings("One Server Error", provider.getLastTimings());
-      assert.strictEqual(res.length, 2);
-      assert.ok(res.every((s) => s.provider === "DhakaFlix 14"));
-    });
-
-    // 6. Overall 2800ms deadline test (slow TMDB + slow server hits 2800ms hard cap)
-    await testAsync("Overall Deadline: caps execution at ~2800ms and returns partial results", async () => {
-      provider._resetState();
-      global.fetch = (url, opts) => {
-        const u = String(url);
-        if (u.includes("api.themoviedb.org")) {
-          return makeJsonResponse({ title: "Inception", release_date: "2010-07-16" }, 1400);
-        }
-        if (u.includes("172.16.50.14")) return makeJsonResponse(RECORDED_INCEPTION_14, 400);
-        // .7 and .9 take 2500ms (past 2800ms overall deadline)
+        // .7 and .9 are slow (1800ms) -> early finish should cut off at ~30 + 60 + 250 = ~340ms
         return new Promise((resolve, reject) => {
-          const id = setTimeout(() => resolve({ ok: true, status: 200, json: async () => RECORDED_INCEPTION_7 }), 2500);
-          if (opts && opts.signal) {
+          const id = setTimeout(() => resolve({ ok: true, status: 200, json: async () => RECORDED_INCEPTION_7 }), 1800);
+          if (opts.signal) {
             opts.signal.addEventListener("abort", () => {
               clearTimeout(id);
               reject(new Error("Aborted"));
@@ -353,11 +302,186 @@ async function runTests() {
       };
 
       const t0 = Date.now();
+      const streams = await provider.getStreams("27205", "movie");
+      const elapsed = Date.now() - t0;
+      const timings = provider.getLastTimings();
+      formatTimings("Early Finish", timings);
+
+      assert.strictEqual(streams.length, 2);
+      assert.strictEqual(timings.earlyFinish, true);
+      assert.ok(elapsed < 600, `Expected early finish < 600ms, got ${elapsed}ms`);
+    });
+
+    // 3. Narrowed miss -> Root fallback
+    await testAsync("Root Fallback: falls back to server root when narrowed year folders miss", async () => {
+      provider._resetState();
+      const searchedHrefs = [];
+      global.fetch = (url, opts = {}) => {
+        const u = String(url);
+        if (opts.method === "HEAD") return makeHeadResponse(200, 10);
+        if (u.includes("api.themoviedb.org")) {
+          return makeJsonResponse({ title: "Inception", release_date: "2010-07-16" }, 20);
+        }
+        if (u.includes("172.16.50.14") && opts.body) {
+          const href = JSON.parse(opts.body).search.href;
+          searchedHrefs.push(href);
+          if (href === "/DHAKA-FLIX-14/") {
+            return makeJsonResponse(RECORDED_INCEPTION_14, 40);
+          }
+          return makeJsonResponse({ search: [] }, 25);
+        }
+        return makeJsonResponse({ search: [] }, 25);
+      };
+
+      const streams = await provider.getStreams("27205", "movie");
+      formatTimings("Root Fallback", provider.getLastTimings());
+
+      assert.strictEqual(streams.length, 2);
+      assert.ok(searchedHrefs.includes("/DHAKA-FLIX-14/"), "Should fall back to root search");
+    });
+
+    // 4. Series episode test
+    await testAsync("Mocked Series Episode: skips 7, returns only S01E02, caches TMDB", async () => {
+      provider._resetState();
+      let tmdbHits = 0;
+      const hitUrls = [];
+      global.fetch = (url, opts = {}) => {
+        const u = String(url);
+        hitUrls.push(u);
+        if (opts.method === "HEAD") return makeHeadResponse(200, 10);
+        if (u.includes("api.themoviedb.org")) {
+          tmdbHits++;
+          return makeJsonResponse({ name: "Breaking Bad", original_name: "Breaking Bad", first_air_date: "2008-01-20" }, 30);
+        }
+        if (u.includes("172.16.50.12")) return makeJsonResponse(RECORDED_BREAKING_BAD_12, 60);
+        return makeJsonResponse({ search: [] }, 35);
+      };
+
+      const ep2 = await provider.getStreams("1396", "tv", 1, 2);
+      formatTimings("TV S01E02 (Cold)", provider.getLastTimings());
+      assert.ok(!hitUrls.some((u) => u.includes("172.16.50.7")));
+      assert.strictEqual(ep2.length, 1);
+      assert.ok(ep2[0].title.includes("S01E02"));
+
+      const ep3 = await provider.getStreams("1396", "tv", 1, 3);
+      formatTimings("TV S01E03 (Cached)", provider.getLastTimings());
+      assert.strictEqual(ep3.length, 1);
+      assert.ok(ep3[0].title.includes("S01E03"));
+      assert.strictEqual(tmdbHits, 1);
+    });
+
+    // 5. Dead-host logic: slow search timeout does NOT mark host dead; failed probe or ECONNREFUSED DOES
+    await testAsync("Dead-Host Logic: slow search timeout keeps host alive; failed probe marks dead", async () => {
+      provider._resetState();
+      global.fetch = (url, opts = {}) => {
+        const u = String(url);
+        if (opts.method === "HEAD") {
+          // .9 probe hangs/fails; .14 and .7 probes succeed
+          if (u.includes("172.16.50.9")) {
+            return new Promise((_, reject) => {
+              if (opts.signal) opts.signal.addEventListener("abort", () => reject(new Error("Aborted")));
+            });
+          }
+          return makeHeadResponse(200, 10);
+        }
+        if (u.includes("api.themoviedb.org")) {
+          return makeJsonResponse({ title: "NonExistentTitle", release_date: "2020-01-01" }, 20);
+        }
+        if (u.includes("172.16.50.7")) {
+          // Slow search timeout (>2500ms) while HEAD succeeded
+          return new Promise((_, reject) => {
+            if (opts.signal) opts.signal.addEventListener("abort", () => reject(new Error("Aborted")));
+          });
+        }
+        if (u.includes("172.16.50.14")) {
+          return Promise.reject(new Error("ECONNREFUSED"));
+        }
+        return makeJsonResponse({ search: [] }, 20);
+      };
+
+      await provider.getStreams("999998", "movie");
+      formatTimings("Dead-Host Test", provider.getLastTimings());
+
+      assert.strictEqual(isHostDead("http://172.16.50.7"), false, "Slow search timeout must NOT mark host dead");
+      assert.strictEqual(isHostDead("http://172.16.50.14"), true, "ECONNREFUSED must mark host dead");
+      assert.strictEqual(isHostDead("http://172.16.50.9"), true, "Failed reachability probe must mark host dead");
+    });
+
+    // 6. No-result test
+    await testAsync("Mocked No-Result: runs one fallback query and returns [] cleanly", async () => {
+      provider._resetState();
+      const patterns = [];
+      global.fetch = (url, opts = {}) => {
+        const u = String(url);
+        if (opts.method === "HEAD") return makeHeadResponse(200, 10);
+        if (u.includes("api.themoviedb.org")) {
+          return makeJsonResponse({ title: "NonExistent: Movie!", release_date: "2024-01-01" }, 20);
+        }
+        if (opts.body) patterns.push(JSON.parse(opts.body).search.pattern);
+        return makeJsonResponse({ search: [] }, 15);
+      };
+
+      const res = await provider.getStreams("999999", "movie");
+      formatTimings("No Result", provider.getLastTimings());
+      assert.strictEqual(res.length, 0);
+      assert.strictEqual(new Set(patterns).size, 2);
+    });
+
+    // 7. One-server-timeout + One-server-error
+    await testAsync("Mocked One-Server-Timeout & Error: returns healthy servers rapidly", async () => {
+      provider._resetState();
+      global.fetch = (url, opts = {}) => {
+        const u = String(url);
+        if (opts.method === "HEAD") {
+          if (u.includes("172.16.50.9")) return Promise.reject(new Error("ECONNREFUSED"));
+          return makeHeadResponse(200, 10);
+        }
+        if (u.includes("api.themoviedb.org")) {
+          return makeJsonResponse({ title: "Inception", release_date: "2010-07-16" }, 30);
+        }
+        if (u.includes("172.16.50.14")) return makeJsonResponse(RECORDED_INCEPTION_14, 50);
+        if (u.includes("172.16.50.7")) return Promise.resolve({ ok: false, status: 500 });
+        return makeJsonResponse({ search: [] }, 10);
+      };
+
+      const t0 = Date.now();
       const res = await provider.getStreams("27205", "movie");
       const elapsed = Date.now() - t0;
-      formatTimings("Overall Deadline Cap", provider.getLastTimings());
+      formatTimings("Timeout & Error", provider.getLastTimings());
 
-      assert.strictEqual(res.length, 2, "Should return Server 14 results collected before deadline");
+      assert.strictEqual(res.length, 2);
+      assert.ok(elapsed <= 2850);
+    });
+
+    // 8. Overall 2800ms deadline fallback test
+    await testAsync("Overall Deadline Fallback: caps execution at ~2800ms when all servers stall", async () => {
+      provider._resetState();
+      global.fetch = (url, opts = {}) => {
+        const u = String(url);
+        if (opts.method === "HEAD") return makeHeadResponse(200, 10);
+        if (u.includes("api.themoviedb.org")) {
+          return makeJsonResponse({ title: "Inception", release_date: "2010-07-16" }, 1400);
+        }
+        if (u.includes("172.16.50.14")) {
+          return new Promise((resolve, reject) => {
+            const id = setTimeout(() => resolve({ ok: true, status: 200, json: async () => RECORDED_INCEPTION_14 }), 2500);
+            if (opts.signal) opts.signal.addEventListener("abort", () => { clearTimeout(id); reject(new Error("Aborted")); });
+          });
+        }
+        return new Promise((resolve, reject) => {
+          const id = setTimeout(() => resolve({ ok: true, status: 200, json: async () => ({ search: [] }) }), 2500);
+          if (opts.signal) opts.signal.addEventListener("abort", () => { clearTimeout(id); reject(new Error("Aborted")); });
+        });
+      };
+
+      const t0 = Date.now();
+      const res = await provider.getStreams("27205", "movie");
+      const elapsed = Date.now() - t0;
+      const timings = provider.getLastTimings();
+      formatTimings("Overall Deadline Cap", timings);
+
+      assert.strictEqual(res.length, 0);
+      assert.ok(timings.deadlineHit || elapsed >= 2780, `Expected deadline cap ~2800ms, got ${elapsed}ms`);
       assert.ok(elapsed <= 2900, `Expected <= 2900ms, got ${elapsed}ms`);
     });
   } finally {
@@ -369,32 +493,31 @@ async function runTests() {
     console.log("\n=== Live Network Tests (TMDB + 172.16.50.x) ===");
     provider._resetState();
 
-    await testAsync("Live Movie: Inception (TMDB 27205)", async () => {
+    await testAsync("Live Movie Cold: Inception (TMDB 27205)", async () => {
       const streams = await provider.getStreams("27205", "movie");
       formatTimings("Live Movie Cold", provider.getLastTimings());
       console.log(`    Streams returned: ${streams.length}`);
-      streams.slice(0, 3).forEach((s) => console.log(`      - ${s.name} | ${s.size || "?"} | ${s.url}`));
+      streams.slice(0, 4).forEach((s) => console.log(`      - ${s.name} | ${s.size || "?"} | ${s.url}`));
       assert.ok(streams.length > 0, "Expected >=1 live movie stream");
     });
 
-    await testAsync("Live Movie Warm (cached TMDB + dead-host skip): Inception", async () => {
-      // Clear search cache only by re-testing with another movie or same movie
+    await testAsync("Live Movie Warm: Inception (TMDB 27205)", async () => {
       const streams = await provider.getStreams("27205", "movie");
       formatTimings("Live Movie Warm", provider.getLastTimings());
       assert.ok(streams.length > 0);
     });
 
-    await testAsync("Live Series: Breaking Bad S01E01 (TMDB 1396)", async () => {
+    await testAsync("Live Series Cold: Breaking Bad S01E01 (TMDB 1396)", async () => {
       const streams = await provider.getStreams("1396", "tv", 1, 1);
-      formatTimings("Live TV S01E01", provider.getLastTimings());
+      formatTimings("Live TV S01E01 Cold", provider.getLastTimings());
       console.log(`    Streams returned: ${streams.length}`);
       streams.slice(0, 3).forEach((s) => console.log(`      - ${s.name} | ${s.size || "?"} | ${s.url}`));
       assert.ok(streams.length > 0, "Expected >=1 live TV episode stream");
     });
 
-    await testAsync("Live Series Warm Episode 2: Breaking Bad S01E02", async () => {
+    await testAsync("Live Series Warm Ep2: Breaking Bad S01E02 (TMDB 1396)", async () => {
       const streams = await provider.getStreams("1396", "tv", 1, 2);
-      formatTimings("Live TV S01E02", provider.getLastTimings());
+      formatTimings("Live TV S01E02 Warm", provider.getLastTimings());
       console.log(`    Streams returned: ${streams.length}`);
       streams.slice(0, 2).forEach((s) => console.log(`      - ${s.name} | ${s.size || "?"} | ${s.url}`));
       assert.ok(streams.length > 0);

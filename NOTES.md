@@ -103,3 +103,37 @@ Confirmed base paths from Kotlin `mainPage`:
   2. It ran primary servers (`3000ms` timeout) sequentially before fallback servers (`3000ms` timeout).
   3. It generated multiple search query variants per title and fired them all simultaneously per server.
   4. It had no overall deadline cap.
+
+---
+
+## 4. Live Folder Path Verification for Narrowed Searches (v1.1.0, 2026-12-03)
+
+### Confirmed Live (HTTP 200, h5ai directory)
+- **Server 14 (`172.16.50.14`)**:
+  - `/DHAKA-FLIX-14/English Movies (1080p)/(2010) 1080p/` and `/(2024) 1080p/`..`/(2026) 1080p/`
+  - `/DHAKA-FLIX-14/Hindi Movies/(2024)/`..`/(2026)/`
+  - `/DHAKA-FLIX-14/SOUTH INDIAN MOVIES/Hindi Dubbed/(2024)/`..`/(2026)/`
+  - `/DHAKA-FLIX-14/SOUTH INDIAN MOVIES/South Movies/2024/`..`2026/`
+  - `/DHAKA-FLIX-14/Animation Movies (1080p)/` and `/DHAKA-FLIX-14/Animation Movies/`
+  - `/DHAKA-FLIX-14/IMDb Top-250 Movies/`
+  - `/DHAKA-FLIX-14/KOREAN TV & WEB Series/`
+- **Server 7 (`172.16.50.7`)**:
+  - `/DHAKA-FLIX-7/English Movies/(2010)/` and `/(1960-1994)/`..`/(2026)/`
+  - `/DHAKA-FLIX-7/Kolkata Bangla Movies/(2022)/` and `/(1999) & Before/`..`/(2024)/`
+  - `/DHAKA-FLIX-7/3D Movies/`
+  - `/DHAKA-FLIX-7/Foreign Language Movies/Japanese Language/`
+  - `/DHAKA-FLIX-7/Foreign Language Movies/Korean Language/`
+  - `/DHAKA-FLIX-7/Foreign Language Movies/Bangla Dubbing Movies/`
+  - `/DHAKA-FLIX-7/Foreign Language Movies/Pakistani Movie/`
+  - `/DHAKA-FLIX-7/Foreign Language Movies/Chinese Language/`
+- **Server 12 (`172.16.50.12`)**:
+  - `/DHAKA-FLIX-12/TV-WEB-Series/TV Series ★  0  —  9/`
+  - `/DHAKA-FLIX-12/TV-WEB-Series/TV Series ♥  A  —  L/`
+  - `/DHAKA-FLIX-12/TV-WEB-Series/TV Series ♦  M  —  R/`
+  - `/DHAKA-FLIX-12/TV-WEB-Series/TV Series ♦  S  —  Z/`
+
+### Confirmed NOT Present on Live Server (Removed from Narrowed List)
+- `/DHAKA-FLIX-7/English Movies (1080p)/(2024) 1080p/` returned **HTTP 404** (Server 7 root only contains `3D Movies`, `English Movies`, `Foreign Language Movies`, `Kolkata Bangla Movies`).
+
+### Could Not Verify Live
+- **Server 9 (`172.16.50.9`)**: Timed out on `HEAD` and `GET` probes during testing (`unreachable` from test network), so `/DHAKA-FLIX-9/Documentary/`, `/DHAKA-FLIX-9/Anime & Cartoon TV Series/`, and `/DHAKA-FLIX-9/KOREAN TV & WEB Series/` remain unverified live and rely on `BdixDhakaFlix9Provider.kt`.

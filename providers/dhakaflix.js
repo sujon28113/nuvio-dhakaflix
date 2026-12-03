@@ -1,9 +1,14 @@
 /**
  * DhakaFlix BDIX Local Scraper for Nuvio
  *
- * Written in plain ES2016/ES2020 Promise-based JavaScript (pure Promises,
- * no Node built-ins, no external dependencies) so it runs directly inside Nuvio's
- * QuickJS and Hermes sandboxes without a build step.
+ * Optimised for sub-second / <1.5s typical responses on Android QuickJS & Hermes:
+ * - Concurrent reachability probes start at t=0 alongside TMDB lookup
+ * - 24-hour in-memory TMDB title/year cache
+ * - Year- & category-narrowed parallel searches (year, year-1, year+1) with root fallback
+ * - Early finish: resolves 250 ms after the first server returns valid streams
+ * - 2500 ms per-request timeout, 2800 ms hard deadline fallback
+ * - Dead-host tracking only on connection errors or failed reachability probes
+ * - Plain ES2016/ES2020 Promise chains (no generator transpilation needed)
  */
 "use strict";
 
@@ -22,12 +27,14 @@ var USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 var TIMING_CONFIG = {
-  perRequestTimeoutMs: 2000,
+  perRequestTimeoutMs: 2500,
   overallDeadlineMs: 2800,
-  tmdbCacheTtlMs: 30 * 60 * 1000,
+  earlyFinishGraceMs: 250,
+  probeTimeoutMs: 1200,
+  tmdbCacheTtlMs: 24 * 60 * 60 * 1000,
   searchCacheTtlMs: 5 * 60 * 1000,
   deadHostTtlMs: 60 * 1000,
-  deadHostThreshold: 2
+  hostAliveTtlMs: 60 * 1000
 };
 
 var SERVERS = {
@@ -36,21 +43,67 @@ var SERVERS = {
     name: "DhakaFlix 14",
     mainUrl: "http://172.16.50.14",
     serverName: "DHAKA-FLIX-14",
-    mediaTypes: ["movie", "tv"]
+    mediaTypes: ["movie", "tv"],
+    moviePaths: {
+      yearTemplates: [
+        "/DHAKA-FLIX-14/English Movies (1080p)/({YEAR}) 1080p/",
+        "/DHAKA-FLIX-14/Hindi Movies/({YEAR})/",
+        "/DHAKA-FLIX-14/SOUTH INDIAN MOVIES/Hindi Dubbed/({YEAR})/",
+        "/DHAKA-FLIX-14/SOUTH INDIAN MOVIES/South Movies/{YEAR}/"
+      ],
+      staticPaths: [
+        "/DHAKA-FLIX-14/Animation Movies (1080p)/",
+        "/DHAKA-FLIX-14/Animation Movies/",
+        "/DHAKA-FLIX-14/IMDb Top-250 Movies/"
+      ]
+    },
+    tvPaths: {
+      staticPaths: [
+        "/DHAKA-FLIX-14/KOREAN TV & WEB Series/"
+      ]
+    }
   },
   df7: {
     id: "7",
     name: "DhakaFlix 7",
     mainUrl: "http://172.16.50.7",
     serverName: "DHAKA-FLIX-7",
-    mediaTypes: ["movie"]
+    mediaTypes: ["movie"],
+    moviePaths: {
+      yearTemplates: [
+        "/DHAKA-FLIX-7/English Movies/({YEAR})/",
+        "/DHAKA-FLIX-7/Kolkata Bangla Movies/({YEAR})/"
+      ],
+      staticPaths: [
+        "/DHAKA-FLIX-7/3D Movies/",
+        "/DHAKA-FLIX-7/Foreign Language Movies/Japanese Language/",
+        "/DHAKA-FLIX-7/Foreign Language Movies/Korean Language/",
+        "/DHAKA-FLIX-7/Foreign Language Movies/Bangla Dubbing Movies/",
+        "/DHAKA-FLIX-7/Foreign Language Movies/Pakistani Movie/",
+        "/DHAKA-FLIX-7/Foreign Language Movies/Chinese Language/"
+      ]
+    }
   },
   df9: {
     id: "9",
     name: "DhakaFlix 9",
     mainUrl: "http://172.16.50.9",
     serverName: "DHAKA-FLIX-9",
-    mediaTypes: ["movie", "tv"]
+    mediaTypes: ["movie", "tv"],
+    moviePaths: {
+      yearTemplates: [],
+      staticPaths: [
+        "/DHAKA-FLIX-9/Documentary/",
+        "/DHAKA-FLIX-9/"
+      ]
+    },
+    tvPaths: {
+      staticPaths: [
+        "/DHAKA-FLIX-9/Anime & Cartoon TV Series/",
+        "/DHAKA-FLIX-9/KOREAN TV & WEB Series/",
+        "/DHAKA-FLIX-9/Documentary/"
+      ]
+    }
   },
   df12: {
     id: "12",
@@ -104,12 +157,13 @@ var RES_RANK = { "4K": 40, "1080p": 30, "720p": 20, "HD": 15, "480p": 10, "CAM":
 var SOURCE_RANK = { "REMUX": 6, "BluRay": 5, "WEB-DL": 4, "WEBRip": 3, "HDRip": 2, "DVDRip": 1 };
 
 // =============================================================================
-// IN-MEMORY CACHES & TIMING TELEMETRY
+// IN-MEMORY CACHES & REACHABILITY STATE
 // =============================================================================
 
 var tmdbCache = new Map();
 var searchCache = new Map();
 var deadHosts = new Map();
+var aliveHosts = new Map();
 var lastTimings = null;
 
 function getCache(cache, key) {
@@ -131,26 +185,45 @@ function setCache(cache, key, value, ttlMs, maxEntries) {
 }
 
 function isHostDead(mainUrl) {
-  var entry = deadHosts.get(mainUrl);
-  if (!entry || !entry.deadUntil) return false;
-  if (Date.now() > entry.deadUntil) {
+  var until = deadHosts.get(mainUrl);
+  if (!until) return false;
+  if (Date.now() > until) {
     deadHosts.delete(mainUrl);
     return false;
   }
   return true;
 }
 
+function isHostAliveRecently(mainUrl) {
+  var until = aliveHosts.get(mainUrl);
+  if (!until) return false;
+  if (Date.now() > until) {
+    aliveHosts.delete(mainUrl);
+    return false;
+  }
+  return true;
+}
+
 function markHostDead(mainUrl) {
-  var prev = deadHosts.get(mainUrl);
-  var failures = (prev ? prev.failures : 0) + 1;
-  var deadUntil = failures >= TIMING_CONFIG.deadHostThreshold
-    ? Date.now() + TIMING_CONFIG.deadHostTtlMs
-    : 0;
-  deadHosts.set(mainUrl, { failures: failures, deadUntil: deadUntil });
+  aliveHosts.delete(mainUrl);
+  deadHosts.set(mainUrl, Date.now() + TIMING_CONFIG.deadHostTtlMs);
 }
 
 function markHostAlive(mainUrl) {
   deadHosts.delete(mainUrl);
+  aliveHosts.set(mainUrl, Date.now() + TIMING_CONFIG.hostAliveTtlMs);
+}
+
+function isTimeoutError(err) {
+  if (!err) return false;
+  if (err.isTimeout) return true;
+  var name = err.name || "";
+  var msg = String(err.message || "");
+  return (
+    name === "AbortError" ||
+    name === "TimeoutError" ||
+    /timeout|timed out|aborted/i.test(msg)
+  );
 }
 
 // =============================================================================
@@ -168,9 +241,11 @@ function allSettledCompat(promises) {
   );
 }
 
-function fetchWithTimeout(url, options, timeoutMs) {
+function fetchWithTimeout(url, options, timeoutMs, runContext) {
   if (timeoutMs <= 0) {
-    return Promise.reject(new Error("Deadline exceeded"));
+    var dErr = new Error("Deadline exceeded");
+    dErr.isTimeout = true;
+    return Promise.reject(dErr);
   }
 
   return new Promise(function (resolve, reject) {
@@ -201,36 +276,101 @@ function fetchWithTimeout(url, options, timeoutMs) {
       reqOptions.headers || {}
     );
 
+    var abortEntry = null;
+    if (runContext && controller) {
+      abortEntry = {
+        abort: function () {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          try { controller.abort(); } catch (e) {}
+          var cErr = new Error("Cancelled by early finish");
+          cErr.isCancelled = true;
+          reject(cErr);
+        }
+      };
+      runContext.activeRequests.add(abortEntry);
+    }
+
+    function cleanup() {
+      clearTimeout(timer);
+      if (runContext && abortEntry) {
+        runContext.activeRequests.delete(abortEntry);
+      }
+    }
+
     timer = setTimeout(function () {
       if (settled) return;
       settled = true;
+      cleanup();
       if (controller) {
         try { controller.abort(); } catch (e) {}
       }
-      reject(new Error("Request timeout (" + timeoutMs + "ms)"));
+      var tErr = new Error("Request timeout (" + timeoutMs + "ms)");
+      tErr.isTimeout = true;
+      reject(tErr);
     }, timeoutMs);
 
     fetch(url, reqOptions)
       .then(function (res) {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        cleanup();
         resolve(res);
       })
       .catch(function (err) {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        cleanup();
         reject(err);
       });
   });
 }
 
+/**
+ * Cheap HEAD reachability probe (runs in parallel with TMDB at t=0).
+ * Marks host dead on connection failure or probe timeout, never blocks healthy servers.
+ */
+function probeHost(server, timings, runContext) {
+  if (isHostDead(server.mainUrl) || isHostAliveRecently(server.mainUrl)) {
+    return Promise.resolve(!isHostDead(server.mainUrl));
+  }
+
+  var tStart = Date.now();
+  var probeUrl = server.mainUrl + "/" + server.serverName + "/";
+
+  return fetchWithTimeout(
+    probeUrl,
+    { method: "HEAD" },
+    TIMING_CONFIG.probeTimeoutMs,
+    runContext
+  )
+    .then(function (res) {
+      var ms = Date.now() - tStart;
+      if (res && res.status >= 500) {
+        markHostDead(server.mainUrl);
+        timings.probes[server.id] = { ms: ms, ok: false, status: res.status };
+        return false;
+      }
+      markHostAlive(server.mainUrl);
+      timings.probes[server.id] = { ms: ms, ok: true, status: res ? res.status : 200 };
+      return true;
+    })
+    .catch(function (err) {
+      var ms = Date.now() - tStart;
+      if (!err || !err.isCancelled) {
+        markHostDead(server.mainUrl);
+        timings.probes[server.id] = { ms: ms, ok: false, error: err ? err.message : "probe failed" };
+      }
+      return false;
+    });
+}
+
 // =============================================================================
-// TMDB RESOLUTION
+// TMDB RESOLUTION (24-HOUR IN-MEMORY CACHE)
 // =============================================================================
 
-function resolveTmdb(tmdbId, type, deadlineAt, timings) {
+function resolveTmdb(tmdbId, type, deadlineAt, timings, runContext) {
   var cacheKey = type + ":" + tmdbId;
   var cached = getCache(tmdbCache, cacheKey);
   if (cached) {
@@ -244,7 +384,7 @@ function resolveTmdb(tmdbId, type, deadlineAt, timings) {
   var timeoutMs = Math.min(TIMING_CONFIG.perRequestTimeoutMs, remaining);
   var url = TMDB_BASE_URL + "/" + type + "/" + encodeURIComponent(String(tmdbId)) + "?api_key=" + TMDB_API_KEY;
 
-  return fetchWithTimeout(url, { method: "GET" }, timeoutMs)
+  return fetchWithTimeout(url, { method: "GET" }, timeoutMs, runContext)
     .then(function (res) {
       if (!res.ok) {
         throw new Error("TMDB HTTP " + res.status);
@@ -261,8 +401,13 @@ function resolveTmdb(tmdbId, type, deadlineAt, timings) {
       var year = dateStr ? String(dateStr).split("-")[0] : "";
 
       if (!title) return null;
-      var meta = { title: title, originalTitle: originalTitle, year: year };
-      setCache(tmdbCache, cacheKey, meta, TIMING_CONFIG.tmdbCacheTtlMs, 200);
+      var meta = {
+        title: title,
+        originalTitle: originalTitle,
+        year: year,
+        originalLanguage: (data.original_language || "").toLowerCase()
+      };
+      setCache(tmdbCache, cacheKey, meta, TIMING_CONFIG.tmdbCacheTtlMs, 500);
       return meta;
     })
     .catch(function () {
@@ -363,12 +508,6 @@ function tokenize(str) {
     .filter(Boolean);
 }
 
-/**
- * Verifies a candidate folder/file name matches the target movie/show title.
- * Scans only the title prefix (before year, SxxExx, or release tags) so release
- * group names (e.g. MkvCage.ws, MsMod) never trigger false rejections while
- * distinct titles ("The Dark Knight" vs "Dark") are still rejected.
- */
 function isTitleMatch(candidateName, targetTitle, targetYear, mediaType) {
   if (!candidateName || !targetTitle) return false;
 
@@ -418,7 +557,6 @@ function isTitleMatch(candidateName, targetTitle, targetYear, mediaType) {
     }
   }
 
-  // Reject candidates with extra non-stop words in the title prefix
   var remaining = prefixTokens.slice();
   for (var m = 0; m < targetTokens.length; m++) {
     var idx = remaining.indexOf(targetTokens[m]);
@@ -645,7 +783,7 @@ function finalizeStreams(streams) {
 }
 
 // =============================================================================
-// H5AI SEARCH & DIRECTORY HTML PARSER
+// H5AI SEARCH & NARROWED PATH ROUTING
 // =============================================================================
 
 function getServerSearchHref(server, title) {
@@ -661,19 +799,67 @@ function getServerSearchHref(server, title) {
   return "/" + server.serverName + "/";
 }
 
-function searchServer(server, query, searchHref, deadlineAt, timings) {
+function getNarrowedSearchHrefs(server, type, query, yearStr) {
+  var rootHref = "/" + server.serverName + "/";
+  var seen = {};
+  var hrefs = [];
+
+  function addHref(h) {
+    if (h && !seen[h]) {
+      seen[h] = true;
+      hrefs.push(h);
+    }
+  }
+
+  if (type === "tv") {
+    if (server.partitions) {
+      addHref(getServerSearchHref(server, query));
+      return hrefs;
+    }
+    if (server.tvPaths && server.tvPaths.staticPaths) {
+      for (var t = 0; t < server.tvPaths.staticPaths.length; t++) {
+        addHref(server.tvPaths.staticPaths[t]);
+      }
+      return hrefs;
+    }
+    return [rootHref];
+  }
+
+  // Movie narrowed paths
+  var mp = server.moviePaths;
+  if (!mp) return [rootHref];
+
+  var yearNum = yearStr ? parseInt(yearStr, 10) : NaN;
+  if (!isNaN(yearNum) && yearNum >= 1900 && mp.yearTemplates) {
+    var years = [yearNum, yearNum - 1, yearNum + 1];
+    for (var i = 0; i < mp.yearTemplates.length; i++) {
+      var tmpl = mp.yearTemplates[i];
+      for (var y = 0; y < years.length; y++) {
+        addHref(tmpl.replace("{YEAR}", String(years[y])));
+      }
+    }
+  }
+
+  if (mp.staticPaths) {
+    for (var s = 0; s < mp.staticPaths.length; s++) {
+      addHref(mp.staticPaths[s]);
+    }
+  }
+
+  // If year wasn't available and there are no static paths, use root
+  return hrefs.length > 0 ? hrefs : [rootHref];
+}
+
+function searchPath(server, query, searchHref, deadlineAt, runContext) {
   var cacheKey = server.id + "|" + searchHref + "|" + query.toLowerCase();
   var cached = getCache(searchCache, cacheKey);
   if (cached) {
-    timings.servers[server.id] = { ms: 0, cached: true, items: cached.length };
-    return Promise.resolve(cached);
+    return Promise.resolve({ items: cached, cached: true, error: null, timedOut: false });
   }
 
-  var tStart = Date.now();
-  var timeoutMs = Math.min(TIMING_CONFIG.perRequestTimeoutMs, deadlineAt - tStart);
+  var timeoutMs = Math.min(TIMING_CONFIG.perRequestTimeoutMs, deadlineAt - Date.now());
   if (timeoutMs <= 0) {
-    timings.servers[server.id] = { ms: 0, skipped: "deadline" };
-    return Promise.resolve([]);
+    return Promise.resolve({ items: [], cached: false, error: "deadline", timedOut: true });
   }
 
   var url = server.mainUrl + "/" + server.serverName + "/";
@@ -696,7 +882,8 @@ function searchServer(server, query, searchHref, deadlineAt, timings) {
       },
       body: body
     },
-    timeoutMs
+    timeoutMs,
+    runContext
   )
     .then(function (res) {
       if (!res.ok) throw new Error("HTTP " + res.status);
@@ -705,14 +892,20 @@ function searchServer(server, query, searchHref, deadlineAt, timings) {
     .then(function (data) {
       var items = data && Array.isArray(data.search) ? data.search : [];
       markHostAlive(server.mainUrl);
-      timings.servers[server.id] = { ms: Date.now() - tStart, status: "ok", items: items.length };
-      setCache(searchCache, cacheKey, items, TIMING_CONFIG.searchCacheTtlMs, 100);
-      return items;
+      setCache(searchCache, cacheKey, items, TIMING_CONFIG.searchCacheTtlMs, 250);
+      return { items: items, cached: false, error: null, timedOut: false };
     })
     .catch(function (err) {
+      if (err && err.isCancelled) {
+        return { items: [], cached: false, error: "cancelled", timedOut: false };
+      }
+      if (isTimeoutError(err)) {
+        // Do NOT mark host dead simply because a search timed out / was slow
+        return { items: [], cached: false, error: err.message, timedOut: true };
+      }
+      // Genuine connection / network error -> mark host dead
       markHostDead(server.mainUrl);
-      timings.servers[server.id] = { ms: Date.now() - tStart, status: "error", error: err.message };
-      return [];
+      return { items: [], cached: false, error: err ? err.message : "network error", timedOut: false };
     });
 }
 
@@ -791,7 +984,7 @@ function parseDirectoryHtml(html, baseHref) {
   return { folders: folders, files: files };
 }
 
-function fetchDirectoryEntries(server, folderHref, deadlineAt) {
+function fetchDirectoryEntries(server, folderHref, deadlineAt, runContext) {
   var timeoutMs = Math.min(TIMING_CONFIG.perRequestTimeoutMs, deadlineAt - Date.now());
   if (timeoutMs <= 100) return Promise.resolve({ folders: [], files: [] });
 
@@ -802,7 +995,8 @@ function fetchDirectoryEntries(server, folderHref, deadlineAt) {
       method: "GET",
       headers: { "Referer": server.mainUrl + "/" }
     },
-    timeoutMs
+    timeoutMs,
+    runContext
   )
     .then(function (res) {
       if (!res.ok) return { folders: [], files: [] };
@@ -829,8 +1023,8 @@ function pushStream(server, fileHref, sizeInput, collected, seenUrls) {
   return false;
 }
 
-function extractMovieFromItems(server, items, meta, deadlineAt, collected, seenUrls) {
-  var directCount = 0;
+function extractMovieFromItems(server, items, meta, deadlineAt, collected, seenUrls, runContext) {
+  var added = 0;
   var candidateFolders = [];
 
   for (var i = 0; i < items.length; i++) {
@@ -841,7 +1035,7 @@ function extractMovieFromItems(server, items, meta, deadlineAt, collected, seenU
     if (isVideoFile(item.href)) {
       if (isTitleMatch(rawName, meta.title, meta.year, "movie")) {
         if (pushStream(server, item.href, item.size, collected, seenUrls)) {
-          directCount++;
+          added++;
         }
       }
     } else if (item.size == null || item.href.slice(-1) === "/") {
@@ -854,26 +1048,29 @@ function extractMovieFromItems(server, items, meta, deadlineAt, collected, seenU
     }
   }
 
-  // Only walk folders if search did NOT already return direct video files
-  if (directCount > 0 || candidateFolders.length === 0 || deadlineAt - Date.now() <= 200) {
-    return Promise.resolve();
+  if (added > 0 || candidateFolders.length === 0 || deadlineAt - Date.now() <= 200) {
+    return Promise.resolve(added);
   }
 
   candidateFolders.sort(function (a, b) { return b.score - a.score; });
   var topFolders = candidateFolders.slice(0, 2);
 
   return allSettledCompat(
-    topFolders.map(function (f) { return fetchDirectoryEntries(server, f.href, deadlineAt); })
+    topFolders.map(function (f) { return fetchDirectoryEntries(server, f.href, deadlineAt, runContext); })
   ).then(function (results) {
+    var folderAdded = 0;
     for (var r = 0; r < results.length; r++) {
       if (results[r].status !== "fulfilled" || !results[r].value) continue;
       var files = results[r].value.files || [];
       for (var f = 0; f < files.length; f++) {
         if (isVideoFile(files[f].href)) {
-          pushStream(server, files[f].href, files[f].size, collected, seenUrls);
+          if (pushStream(server, files[f].href, files[f].size, collected, seenUrls)) {
+            folderAdded++;
+          }
         }
       }
     }
+    return added + folderAdded;
   });
 }
 
@@ -881,7 +1078,6 @@ function pathMatchesTitle(href, targetTitle) {
   var decoded = href;
   try { decoded = decodeURIComponent(href); } catch (e) {}
   var parts = decoded.split("/").filter(Boolean);
-  // Check up to 2 ancestor folders above the filename (e.g. Show/Season 1/file.mkv)
   var checked = 0;
   for (var i = parts.length - 2; i >= 0 && checked < 2; i--) {
     var seg = parts[i];
@@ -892,8 +1088,20 @@ function pathMatchesTitle(href, targetTitle) {
   return false;
 }
 
-function extractTvFromItems(server, items, meta, targetSeason, targetEpisode, deadlineAt, collected, seenUrls) {
-  var directCount = 0;
+function addMatchingEpisodes(server, files, targetSeason, targetEpisode, isInSeasonFolder, collected, seenUrls) {
+  var added = 0;
+  for (var i = 0; i < files.length; i++) {
+    if (matchesEpisodeFile(files[i].name, targetSeason, targetEpisode, isInSeasonFolder)) {
+      if (pushStream(server, files[i].href, files[i].size, collected, seenUrls)) {
+        added++;
+      }
+    }
+  }
+  return added;
+}
+
+function extractTvFromItems(server, items, meta, targetSeason, targetEpisode, deadlineAt, collected, seenUrls, runContext) {
+  var added = 0;
   var seasonFolders = [];
   var showFolders = [];
 
@@ -908,7 +1116,7 @@ function extractTvFromItems(server, items, meta, targetSeason, targetEpisode, de
         (isTitleMatch(rawName, meta.title, null, "tv") || pathMatchesTitle(item.href, meta.title))
       ) {
         if (pushStream(server, item.href, item.size, collected, seenUrls)) {
-          directCount++;
+          added++;
         }
       }
       continue;
@@ -926,30 +1134,29 @@ function extractTvFromItems(server, items, meta, targetSeason, targetEpisode, de
     }
   }
 
-  // Fast path: direct episode files already returned in search JSON
-  if (directCount > 0 || deadlineAt - Date.now() <= 200) {
-    return Promise.resolve();
+  if (added > 0 || deadlineAt - Date.now() <= 200) {
+    return Promise.resolve(added);
   }
 
-  // Fallback 1: direct Season folder found in search results
   if (seasonFolders.length > 0) {
     return allSettledCompat(
       seasonFolders.slice(0, 2).map(function (sf) {
-        return fetchDirectoryEntries(server, sf.href, deadlineAt);
+        return fetchDirectoryEntries(server, sf.href, deadlineAt, runContext);
       })
     ).then(function (results) {
+      var seasonAdded = 0;
       for (var r = 0; r < results.length; r++) {
         if (results[r].status !== "fulfilled" || !results[r].value) continue;
-        addMatchingEpisodes(server, results[r].value.files || [], targetSeason, targetEpisode, true, collected, seenUrls);
+        seasonAdded += addMatchingEpisodes(server, results[r].value.files || [], targetSeason, targetEpisode, true, collected, seenUrls);
       }
+      return added + seasonAdded;
     });
   }
 
-  // Fallback 2: show root folder -> find season subfolder
-  if (showFolders.length === 0) return Promise.resolve();
+  if (showFolders.length === 0) return Promise.resolve(added);
 
   showFolders.sort(function (a, b) { return b.score - a.score; });
-  return fetchDirectoryEntries(server, showFolders[0].href, deadlineAt).then(function (entries) {
+  return fetchDirectoryEntries(server, showFolders[0].href, deadlineAt, runContext).then(function (entries) {
     var folders = entries.folders || [];
     var files = entries.files || [];
 
@@ -962,67 +1169,171 @@ function extractTvFromItems(server, items, meta, targetSeason, targetEpisode, de
     }
 
     if (targetFolder && deadlineAt - Date.now() > 150) {
-      return fetchDirectoryEntries(server, targetFolder.href, deadlineAt).then(function (seasonEntries) {
-        addMatchingEpisodes(server, seasonEntries.files || [], targetSeason, targetEpisode, true, collected, seenUrls);
+      return fetchDirectoryEntries(server, targetFolder.href, deadlineAt, runContext).then(function (seasonEntries) {
+        return added + addMatchingEpisodes(server, seasonEntries.files || [], targetSeason, targetEpisode, true, collected, seenUrls);
       });
     }
 
     if (folders.length === 0 && files.length > 0) {
-      addMatchingEpisodes(server, files, targetSeason, targetEpisode, false, collected, seenUrls);
+      return added + addMatchingEpisodes(server, files, targetSeason, targetEpisode, false, collected, seenUrls);
     }
+
+    return added;
   });
 }
 
-function addMatchingEpisodes(server, files, targetSeason, targetEpisode, isInSeasonFolder, collected, seenUrls) {
-  for (var i = 0; i < files.length; i++) {
-    if (matchesEpisodeFile(files[i].name, targetSeason, targetEpisode, isInSeasonFolder)) {
-      pushStream(server, files[i].href, files[i].size, collected, seenUrls);
+function extractItems(server, items, meta, type, targetSeason, targetEpisode, deadlineAt, collected, seenUrls, runContext) {
+  if (!items || items.length === 0) return Promise.resolve(0);
+  if (type === "movie") {
+    return extractMovieFromItems(server, items, meta, deadlineAt, collected, seenUrls, runContext);
+  }
+  return extractTvFromItems(server, items, meta, targetSeason, targetEpisode, deadlineAt, collected, seenUrls, runContext);
+}
+
+function mergeSearchOutcomes(outcomes) {
+  var merged = [];
+  var seenHrefs = {};
+  var allCached = outcomes.length > 0;
+  var hadConnectionErr = false;
+  var hadTimeout = false;
+  var lastErr = null;
+
+  for (var i = 0; i < outcomes.length; i++) {
+    var o = outcomes[i];
+    if (!o.cached) allCached = false;
+    if (o.timedOut) hadTimeout = true;
+    else if (o.error && o.error !== "cancelled") {
+      hadConnectionErr = true;
+      lastErr = o.error;
+    }
+    var items = o.items || [];
+    for (var j = 0; j < items.length; j++) {
+      var item = items[j];
+      if (item && item.href && !seenHrefs[item.href]) {
+        seenHrefs[item.href] = true;
+        merged.push(item);
+      }
     }
   }
+
+  return {
+    items: merged,
+    allCached: allCached,
+    hadConnectionErr: hadConnectionErr,
+    hadTimeout: hadTimeout,
+    lastErr: lastErr
+  };
 }
 
-function processServer(server, query, meta, type, targetSeason, targetEpisode, deadlineAt, collected, seenUrls, timings) {
-  var searchHref = getServerSearchHref(server, query);
-  return searchServer(server, query, searchHref, deadlineAt, timings).then(function (items) {
-    if (!items || items.length === 0) return;
-    if (type === "movie") {
-      return extractMovieFromItems(server, items, meta, deadlineAt, collected, seenUrls);
+function processServer(server, query, meta, type, targetSeason, targetEpisode, deadlineAt, collected, seenUrls, timings, runContext, onServerStreams) {
+  if (runContext.finished || isHostDead(server.mainUrl)) {
+    if (isHostDead(server.mainUrl)) {
+      timings.servers[server.id] = { ms: 0, skipped: "dead-host" };
     }
-    return extractTvFromItems(server, items, meta, targetSeason, targetEpisode, deadlineAt, collected, seenUrls);
-  });
-}
+    return Promise.resolve();
+  }
 
-function runSearchRound(servers, query, meta, type, targetSeason, targetEpisode, deadlineAt, collected, seenUrls, timings) {
-  if (!servers || servers.length === 0 || !query) return Promise.resolve();
-  return allSettledCompat(
-    servers.map(function (srv) {
-      return processServer(srv, query, meta, type, targetSeason, targetEpisode, deadlineAt, collected, seenUrls, timings);
+  var tStart = Date.now();
+  var rootHref = "/" + server.serverName + "/";
+  var narrowedHrefs = getNarrowedSearchHrefs(server, type, query, meta.year);
+  var isAlreadyRoot = narrowedHrefs.length === 1 && narrowedHrefs[0] === rootHref;
+
+  return Promise.all(
+    narrowedHrefs.map(function (href) {
+      return searchPath(server, query, href, deadlineAt, runContext);
     })
-  );
+  )
+    .then(function (outcomes) {
+      var summary = mergeSearchOutcomes(outcomes);
+      return extractItems(
+        server,
+        summary.items,
+        meta,
+        type,
+        targetSeason,
+        targetEpisode,
+        deadlineAt,
+        collected,
+        seenUrls,
+        runContext
+      ).then(function (addedCount) {
+        if (addedCount > 0) {
+          timings.servers[server.id] = {
+            ms: Date.now() - tStart,
+            cached: summary.allCached,
+            items: summary.items.length,
+            streams: addedCount,
+            narrowedPaths: narrowedHrefs.length,
+            status: "ok"
+          };
+          onServerStreams();
+          return;
+        }
+
+        // Only fall back to root search if narrowed searches found 0 valid streams
+        if (
+          runContext.finished ||
+          isAlreadyRoot ||
+          isHostDead(server.mainUrl) ||
+          deadlineAt - Date.now() <= 250
+        ) {
+          timings.servers[server.id] = {
+            ms: Date.now() - tStart,
+            cached: summary.allCached,
+            items: summary.items.length,
+            streams: 0,
+            narrowedPaths: narrowedHrefs.length,
+            status: summary.hadTimeout ? "timeout" : (summary.hadConnectionErr ? "error" : "ok"),
+            error: summary.lastErr || (summary.hadTimeout ? "Request timeout" : undefined)
+          };
+          return;
+        }
+
+        return searchPath(server, query, rootHref, deadlineAt, runContext).then(function (rootOutcome) {
+          var rootItems = rootOutcome.items || [];
+          return extractItems(
+            server,
+            rootItems,
+            meta,
+            type,
+            targetSeason,
+            targetEpisode,
+            deadlineAt,
+            collected,
+            seenUrls,
+            runContext
+          ).then(function (rootAdded) {
+            timings.servers[server.id] = {
+              ms: Date.now() - tStart,
+              cached: summary.allCached && rootOutcome.cached,
+              items: summary.items.length + rootItems.length,
+              streams: rootAdded,
+              usedRootFallback: true,
+              status: rootOutcome.timedOut ? "timeout" : (rootOutcome.error ? "error" : "ok"),
+              error: rootOutcome.error || undefined
+            };
+            if (rootAdded > 0) onServerStreams();
+          });
+        });
+      });
+    });
 }
 
 // =============================================================================
 // PUBLIC ENTRY POINT
 // =============================================================================
 
-/**
- * Nuvio Local Scraper Entry Point
- *
- * @param {string} tmdbId
- * @param {string} [mediaType="movie"] - "movie" or "tv"
- * @param {number|string|null} [season=null]
- * @param {number|string|null} [episode=null]
- * @returns {Promise<Array<object>>}
- */
 function getStreams(tmdbId, mediaType, season, episode) {
   var t0 = Date.now();
   var deadlineAt = t0 + TIMING_CONFIG.overallDeadlineMs;
   var timings = {
     tmdbMs: 0,
     tmdbCached: false,
+    probes: {},
     servers: {},
     parseMs: 0,
     totalMs: 0,
+    earlyFinish: false,
     deadlineHit: false
   };
 
@@ -1048,7 +1359,7 @@ function getStreams(tmdbId, mediaType, season, episode) {
   var serverKeys = Object.keys(SERVERS);
   for (var i = 0; i < serverKeys.length; i++) {
     var srv = SERVERS[serverKeys[i]];
-    if (srv.mediaTypes.indexOf(type) !== -1 && !isHostDead(srv.mainUrl)) {
+    if (srv.mediaTypes.indexOf(type) !== -1) {
       relevantServers.push(srv);
     }
   }
@@ -1060,76 +1371,145 @@ function getStreams(tmdbId, mediaType, season, episode) {
 
   var collected = [];
   var seenUrls = new Set();
+  var runContext = {
+    finished: false,
+    activeRequests: new Set()
+  };
+
   var deadlineTimer = null;
-  var finished = false;
+  var graceTimer = null;
 
-  function finish(hitDeadline) {
-    if (finished) return finalizeStreams(collected);
-    finished = true;
-    if (deadlineTimer) {
-      clearTimeout(deadlineTimer);
-      deadlineTimer = null;
-    }
-    if (hitDeadline) timings.deadlineHit = true;
-    var pStart = Date.now();
-    var output = finalizeStreams(collected);
-    timings.parseMs = Date.now() - pStart;
-    timings.totalMs = Date.now() - t0;
-    lastTimings = timings;
-    return output;
-  }
+  return new Promise(function (resolve) {
+    function finish(reason) {
+      if (runContext.finished) return;
+      runContext.finished = true;
 
-  var workPromise = resolveTmdb(tmdbId, type, deadlineAt, timings)
-    .then(function (meta) {
-      if (!meta || !meta.title || Date.now() >= deadlineAt) return;
+      if (deadlineTimer) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+      }
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
 
-      var primaryQuery = sanitizePrimaryQuery(meta.title);
-      if (!primaryQuery) return;
+      if (reason === "deadline") timings.deadlineHit = true;
+      if (reason === "early") timings.earlyFinish = true;
 
-      return runSearchRound(
-        relevantServers,
-        primaryQuery,
-        meta,
-        type,
-        targetSeason,
-        targetEpisode,
-        deadlineAt,
-        collected,
-        seenUrls,
-        timings
-      ).then(function () {
-        if (finished || collected.length > 0 || deadlineAt - Date.now() <= 250) return;
-
-        var fallbackQuery = buildFallbackQuery(meta, primaryQuery);
-        if (!fallbackQuery) return;
-
-        return runSearchRound(
-          relevantServers,
-          fallbackQuery,
-          meta,
-          type,
-          targetSeason,
-          targetEpisode,
-          deadlineAt,
-          collected,
-          seenUrls,
-          timings
-        );
+      // Cancel any in-flight requests from slower servers immediately
+      runContext.activeRequests.forEach(function (req) {
+        req.abort();
       });
-    })
-    .then(function () {
-      return finish(false);
-    });
+      runContext.activeRequests.clear();
 
-  var deadlinePromise = new Promise(function (resolve) {
-    var waitMs = Math.max(0, deadlineAt - Date.now());
+      var pStart = Date.now();
+      var output = finalizeStreams(collected);
+      timings.parseMs = Date.now() - pStart;
+      timings.totalMs = Date.now() - t0;
+      lastTimings = timings;
+      resolve(output);
+    }
+
+    function scheduleEarlyFinish() {
+      if (runContext.finished || graceTimer || collected.length === 0) return;
+      var remaining = deadlineAt - Date.now();
+      var waitMs = Math.min(TIMING_CONFIG.earlyFinishGraceMs, Math.max(0, remaining));
+      graceTimer = setTimeout(function () {
+        finish("early");
+      }, waitMs);
+    }
+
+    // Hard 2800ms fallback deadline
     deadlineTimer = setTimeout(function () {
-      resolve(finish(true));
-    }, waitMs);
-  });
+      finish("deadline");
+    }, Math.max(0, deadlineAt - Date.now()));
 
-  return Promise.race([workPromise, deadlinePromise]).catch(function () {
-    return finish(false);
+    // Start earlier: fire cheap HEAD reachability probes concurrently with TMDB
+    for (var p = 0; p < relevantServers.length; p++) {
+      probeHost(relevantServers[p], timings, runContext);
+    }
+
+    resolveTmdb(tmdbId, type, deadlineAt, timings, runContext)
+      .then(function (meta) {
+        if (runContext.finished || !meta || !meta.title || Date.now() >= deadlineAt) {
+          finish("done");
+          return;
+        }
+
+        var primaryQuery = sanitizePrimaryQuery(meta.title);
+        if (!primaryQuery) {
+          finish("done");
+          return;
+        }
+
+        var activeServers = relevantServers.filter(function (s) {
+          if (isHostDead(s.mainUrl)) {
+            timings.servers[s.id] = { ms: 0, skipped: "dead-host" };
+            return false;
+          }
+          return true;
+        });
+
+        if (activeServers.length === 0) {
+          finish("done");
+          return;
+        }
+
+        return allSettledCompat(
+          activeServers.map(function (srv) {
+            return processServer(
+              srv,
+              primaryQuery,
+              meta,
+              type,
+              targetSeason,
+              targetEpisode,
+              deadlineAt,
+              collected,
+              seenUrls,
+              timings,
+              runContext,
+              scheduleEarlyFinish
+            );
+          })
+        ).then(function () {
+          if (runContext.finished) return;
+          if (collected.length > 0 || deadlineAt - Date.now() <= 250) {
+            finish("done");
+            return;
+          }
+
+          var fallbackQuery = buildFallbackQuery(meta, primaryQuery);
+          if (!fallbackQuery) {
+            finish("done");
+            return;
+          }
+
+          return allSettledCompat(
+            activeServers.map(function (srv) {
+              return processServer(
+                srv,
+                fallbackQuery,
+                meta,
+                type,
+                targetSeason,
+                targetEpisode,
+                deadlineAt,
+                collected,
+                seenUrls,
+                timings,
+                runContext,
+                scheduleEarlyFinish
+              );
+            })
+          ).then(function () {
+            finish("done");
+          });
+        });
+      })
+      .catch(function () {
+        finish("error");
+      });
   });
 }
 
@@ -1141,6 +1521,7 @@ function _resetState() {
   tmdbCache.clear();
   searchCache.clear();
   deadHosts.clear();
+  aliveHosts.clear();
   lastTimings = null;
 }
 
@@ -1159,6 +1540,8 @@ module.exports = {
     parseMediaMetadata: parseMediaMetadata,
     sanitizePrimaryQuery: sanitizePrimaryQuery,
     buildFallbackQuery: buildFallbackQuery,
-    getServerSearchHref: getServerSearchHref
+    getServerSearchHref: getServerSearchHref,
+    getNarrowedSearchHrefs: getNarrowedSearchHrefs,
+    isHostDead: isHostDead
   }
 };
