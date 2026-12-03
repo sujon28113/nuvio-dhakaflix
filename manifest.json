@@ -1,0 +1,61 @@
+{
+  "manifestVersion": 1,
+  "name": "DhakaFlix BDIX",
+  "version": "1.0.0",
+  "description": "Ultra-fast local Nuvio scraper for DhakaFlix BDIX servers (14, 12, 7, 9).",
+  "author": "sujon28113",
+  "scrapers": [
+    {
+      "id": "dhakaflix",
+      "name": "DhakaFlix",
+      "description": "Fast parallel BDIX DhakaFlix scraper (Servers 14, 12, 7, 9) for movies, TV series, and anime.",
+      "version": "1.0.0",
+      "author": "sujon28113",
+      "supportedTypes": [
+        "movie",
+        "tv"
+      ],
+      "filename": "providers/dhakaflix.js",
+      "enabled": true,
+      "formats": [
+        "mkv",
+        "mp4"
+      ],
+      "contentLanguage": [
+        "en",
+        "bn",
+        "hi",
+        "ko",
+        "ja"
+      ],
+      "supportsExternalPlayer": true
+    }
+  ],
+  "providers": [
+    {
+      "id": "dhakaflix",
+      "name": "DhakaFlix",
+      "description": "Fast parallel BDIX DhakaFlix scraper (Servers 14, 12, 7, 9) for movies, TV series, and anime.",
+      "version": "1.0.0",
+      "author": "sujon28113",
+      "supportedTypes": [
+        "movie",
+        "tv"
+      ],
+      "filename": "providers/dhakaflix.js",
+      "enabled": true,
+      "formats": [
+        "mkv",
+        "mp4"
+      ],
+      "contentLanguage": [
+        "en",
+        "bn",
+        "hi",
+        "ko",
+        "ja"
+      ],
+      "supportsExternalPlayer": true
+    }
+  ]
+}
